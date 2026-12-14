@@ -4,6 +4,7 @@ import {
   paper, paperMaterial, place, makeCloud, hillShape, scallopPanelShape,
   storyPlane, tabPlane, markClickable, seededRandom,
 } from './paper.js';
+import { applyClickableTransform } from './book-logic.js';
 
 export const PAGES = [
   {
@@ -42,10 +43,16 @@ function addFoldable(spread, object, x = 0, y = 0, z = 0) {
   return object;
 }
 
-function addClickable(spread, object, kind, label) {
+function addClickable(spread, object, kind, label, hitTarget = object) {
   markClickable(object, kind, label);
-  object.userData.restY = object.position.y;
+  object.userData.baseY = object.position.y;
+  object.userData.baseRotationZ = object.rotation.z;
+  object.userData.bounceY = 0;
+  object.userData.bounceRotationZ = 0;
+  object.userData.bounceStart = 0;
   spread.userData.clickables.push(object);
+  if (hitTarget !== object) hitTarget.userData.clickRoot = object;
+  spread.userData.clickableHitTargets.push(hitTarget);
   return object;
 }
 
@@ -55,6 +62,8 @@ function baseSpread(index, leftColor, rightColor, duskLeft, duskRight) {
   spread.name = `spread_${index + 1}_${meta.title}`;
   spread.userData.foldables = [];
   spread.userData.clickables = [];
+  spread.userData.clickableHitTargets = [];
+  spread.userData.foldValue = 1;
   spread.userData.pullValue = 0;
   spread.userData.skyMaterials = [];
 
@@ -92,6 +101,9 @@ function baseSpread(index, leftColor, rightColor, duskLeft, duskRight) {
 }
 
 let travelerTemplate = null;
+let travelerMetrics = null;
+let travelerHitGeometry = null;
+const travelerHitMaterial = new THREE.MeshBasicMaterial({ side: THREE.DoubleSide });
 
 export function setTravelerModel(model) {
   model.traverse((object) => {
@@ -104,44 +116,49 @@ export function setTravelerModel(model) {
       object.material.needsUpdate = true;
     }
   });
+  const sample = model.clone(true);
+  sample.rotation.y = -0.45;
+  sample.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(sample);
+  const empty = box.isEmpty();
+  const rawSize = empty ? new THREE.Vector3(0.5, 1.0, 0.5) : box.getSize(new THREE.Vector3());
+  const center = empty ? new THREE.Vector3(0, 0, 0) : box.getCenter(new THREE.Vector3());
+  const minY = empty ? 0 : box.min.y;
+  const height = Number.isFinite(rawSize.y) && rawSize.y > 1e-5 ? rawSize.y : 0;
+  const scale = height > 0 ? 1.78 / height : 1;
+  const hitSize = new THREE.Vector3(
+    Math.max(0.25, Number.isFinite(rawSize.x) ? rawSize.x : 0.5),
+    Math.max(0.25, Number.isFinite(rawSize.y) ? rawSize.y : 1.0),
+    Math.max(0.25, Number.isFinite(rawSize.z) ? rawSize.z : 0.5),
+  );
+  if (travelerHitGeometry) travelerHitGeometry.dispose();
+  travelerHitGeometry = new THREE.BoxGeometry(hitSize.x, hitSize.y, hitSize.z);
+  travelerMetrics = { center, minY, scale, hitHeight: hitSize.y };
   travelerTemplate = model;
 }
 
 function createTraveler() {
   const traveler = new THREE.Group();
-  if (!travelerTemplate) return traveler;
+  if (!travelerTemplate || !travelerMetrics) return traveler;
+  const { center, minY, scale, hitHeight } = travelerMetrics;
   const model = travelerTemplate.clone(true);
   model.rotation.y = -0.45;
-  const box = new THREE.Box3().setFromObject(model);
-  const size = box.getSize(new THREE.Vector3());
-  const center = box.getCenter(new THREE.Vector3());
-  model.position.set(-center.x, -box.min.y, -center.z);
+  model.position.set(-center.x, -minY, -center.z);
   traveler.add(model);
-  traveler.scale.setScalar(1.78 / size.y);
+
+  const hitProxy = new THREE.Mesh(travelerHitGeometry, travelerHitMaterial);
+  hitProxy.position.set(0, hitHeight / 2, 0);
+  hitProxy.layers.set(1);
+  hitProxy.castShadow = false;
+  hitProxy.receiveShadow = false;
+  hitProxy.name = 'traveler_hit_proxy';
+  hitProxy.userData.clickRoot = traveler;
+  traveler.add(hitProxy);
+  traveler.userData.hitProxy = hitProxy;
+
+  traveler.scale.setScalar(scale);
   traveler.name = 'confirmed_little_prince_and_fox';
   return traveler;
-}
-
-function createFox() {
-  const fox = new THREE.Group();
-  const tail = new THREE.Shape();
-  tail.moveTo(0.20, 0.18);
-  tail.bezierCurveTo(0.90, -0.02, 1.05, 0.48, 0.77, 0.70);
-  tail.bezierCurveTo(0.94, 0.31, 0.51, 0.31, 0.30, 0.53);
-  tail.closePath();
-  fox.add(place(paper(tail, '#C58E59'), 0, 0, 0));
-  fox.add(place(paper(ellipseShape(0.34, 0.54), '#D8B17C'), 0, 0.60, 0.045));
-  fox.add(place(paper(ellipseShape(0.19, 0.37), '#F0D7AB'), 0, 0.58, 0.085));
-  const earLeft = polygonShape([[-0.26, 0], [-0.18, 0.44], [0.02, 0.05]]);
-  const earRight = polygonShape([[0.26, 0], [0.18, 0.44], [-0.02, 0.05]]);
-  fox.add(place(paper(earLeft, '#C58E59'), 0, 1.28, 0.04));
-  fox.add(place(paper(earRight, '#C58E59'), 0, 1.28, 0.04));
-  fox.add(place(paper(circleShape(0.31), '#D8B17C'), 0, 1.22, 0.08));
-  fox.add(place(paper(ellipseShape(0.22, 0.14), '#F1D9B0'), 0, 1.12, 0.13));
-  fox.add(place(paper(circleShape(0.047), '#3F352D', { outline: false }), 0, 1.17, 0.17));
-  fox.add(place(paper(circleShape(0.026), '#3F352D', { outline: false }), -0.11, 1.29, 0.16));
-  fox.add(place(paper(circleShape(0.026), '#3F352D', { outline: false }), 0.11, 1.29, 0.16));
-  return fox;
 }
 
 function createCactus(scale = 1) {
@@ -155,14 +172,10 @@ function createCactus(scale = 1) {
   return cactus;
 }
 
-function createRose(color = '#B95654') {
-  const rose = new THREE.Group();
-  rose.add(place(paper(roundedRectShape(0.055, 0.68, 0.02, false), '#59704D', { outline: false }), 0, 0, 0));
-  const leaf = paper(ellipseShape(0.16, 0.07), '#6F875A');
-  leaf.position.set(0.10, 0.27, 0.02);
-  leaf.rotation.z = 0.45;
-  rose.add(leaf);
-  const blossom = new THREE.Group();
+let roseGeometries = null;
+
+function getRoseGeometries() {
+  if (roseGeometries) return roseGeometries;
   const flowerShape = new THREE.Shape();
   const petalSteps = 48;
   for (let i = 0; i < petalSteps; i += 1) {
@@ -173,8 +186,31 @@ function createRose(color = '#B95654') {
     if (i === 0) flowerShape.moveTo(x, y); else flowerShape.lineTo(x, y);
   }
   flowerShape.closePath();
-  blossom.add(paper(flowerShape, color));
-  blossom.add(place(paper(circleShape(0.085), '#D9856D', { outline: false }), 0, 0, 0.06));
+  const makeExtrude = (shape) => {
+    const geometry = new THREE.ExtrudeGeometry(shape, { depth: 0.035, bevelEnabled: false, curveSegments: 12, steps: 1 });
+    geometry.computeBoundingBox();
+    return geometry;
+  };
+  roseGeometries = {
+    stem: makeExtrude(roundedRectShape(0.055, 0.68, 0.02, false)),
+    leaf: makeExtrude(ellipseShape(0.16, 0.07)),
+    flower: makeExtrude(flowerShape),
+    center: makeExtrude(circleShape(0.085)),
+  };
+  return roseGeometries;
+}
+
+function createRose(color = '#B95654') {
+  const geo = getRoseGeometries();
+  const rose = new THREE.Group();
+  rose.add(place(paper(null, '#59704D', { geometry: geo.stem, outline: false }), 0, 0, 0));
+  const leaf = paper(null, '#6F875A', { geometry: geo.leaf });
+  leaf.position.set(0.10, 0.27, 0.02);
+  leaf.rotation.z = 0.45;
+  rose.add(leaf);
+  const blossom = new THREE.Group();
+  blossom.add(paper(null, color, { geometry: geo.flower }));
+  blossom.add(place(paper(null, '#D9856D', { geometry: geo.center, outline: false }), 0, 0, 0.06));
   blossom.position.y = 0.73;
   rose.add(blossom);
   rose.userData.blossom = blossom;
@@ -225,21 +261,33 @@ function createLighthouse() {
   const tower = polygonShape([[-0.37, 0], [0.37, 0], [0.25, 2.25], [-0.25, 2.25]]);
   lighthouse.add(paper(tower, '#E9D9B6'));
   for (let i = 0; i < 3; i += 1) {
-    const width = 0.66 - i * 0.055;
-    lighthouse.add(place(paper(roundedRectShape(width, 0.29, 0.015, false), '#B75F52', { outline: false }), 0, 0.38 + i * 0.61, 0.045));
+    const width = 0.64 - i * 0.058;
+    lighthouse.add(place(
+      paper(roundedRectShape(width, 0.29, 0.015, true), '#B75F52', { outline: false }),
+      0,
+      0.525 + i * 0.61,
+      0.045,
+    ));
   }
   lighthouse.add(place(paper(roundedRectShape(0.70, 0.16, 0.03), '#4E6170'), 0, 2.28, 0.05));
   lighthouse.add(place(paper(roundedRectShape(0.48, 0.47, 0.04), '#F3C96C'), 0, 2.58, 0.04));
   const roof = polygonShape([[-0.42, 0], [0.42, 0], [0, 0.37]]);
   lighthouse.add(place(paper(roof, '#4E6170'), 0, 2.83, 0.05));
-  const beamShape = polygonShape([[0, -0.12], [3.25, -0.55], [3.25, 0.55], [0, 0.12]]);
-  const beam = paper(beamShape, '#F6D77D', {
-    outline: false, castShadow: false,
-    material: paperMaterial('#F6D77D', { transparent: true, opacity: 0.28, emissive: '#F6C75F', emissiveIntensity: 0.25 }),
+  const beamShape = polygonShape([[0, -0.12], [-3.25, -0.55], [-3.25, 0.55], [0, 0.12]]);
+  const beamMaterial = paperMaterial('#F6D77D', {
+    unique: true, transparent: true, opacity: 0.28, emissive: '#F6C75F', emissiveIntensity: 0.25,
   });
-  beam.position.set(0.20, 2.58, -0.03);
+  const beam = paper(beamShape, '#F6D77D', {
+    outline: false, castShadow: false, material: beamMaterial,
+  });
+  beam.position.set(-0.20, 2.58, -0.03);
   lighthouse.add(beam);
   lighthouse.userData.beam = beam;
+  lighthouse.userData.beamMaterial = beamMaterial;
+  lighthouse.userData.baseEmissive = new THREE.Color('#F6C75F');
+  lighthouse.userData.baseEmissiveIntensity = 0.25;
+  lighthouse.userData.baseOpacity = 0.28;
+  lighthouse.userData.flashStart = 0;
   return lighthouse;
 }
 
@@ -269,12 +317,13 @@ function buildNight() {
   addFoldable(spread, paper(hillShape(8.7, 1.03, 0.18, 4.1), '#344F55'), -4.35, 0.02, -0.67);
   const traveler = addFoldable(spread, createTraveler(), -0.10, 0.05, -0.30);
   traveler.scale.multiplyScalar(1.04);
-  addClickable(spread, traveler, 'traveler', PAGES[0].toast);
+  addClickable(spread, traveler, 'traveler', PAGES[0].toast, traveler.userData.hitProxy || traveler);
 
   spread.userData.onPull = (value) => {
     stars.rotation.z = (value - 0.5) * 0.20;
     moon.rotation.z = value * 0.55;
-    moon.position.y = 3.18 + Math.sin(value * Math.PI) * 0.18;
+    moon.userData.finalY = 3.18 + Math.sin(value * Math.PI) * 0.18;
+    moon.position.y = moon.userData.finalY * (spread.userData.foldValue ?? 1);
     spread.userData.skyMaterials.forEach(({ material, day, dusk }) => material.color.copy(day).lerp(dusk, value * 0.55));
   };
   return spread;
@@ -329,10 +378,11 @@ function buildGarden() {
   }
   const traveler = addFoldable(spread, createTraveler(), 0, 0.03, -0.12);
   traveler.scale.multiplyScalar(0.91);
-  addClickable(spread, traveler, 'traveler', PAGES[1].toast);
+  addClickable(spread, traveler, 'traveler', PAGES[1].toast, traveler.userData.hitProxy || traveler);
 
+  const allRoses = [...roses, ...archFlowers];
   spread.userData.onPull = (value) => {
-    [...roses, ...archFlowers].forEach((rose, i) => {
+    allRoses.forEach((rose, i) => {
       const stagger = THREE.MathUtils.clamp(value * 1.35 - (i % 5) * 0.07, 0, 1);
       const scale = rose.userData.baseScale * (0.62 + stagger * 0.38);
       rose.scale.setScalar(scale);
@@ -357,20 +407,21 @@ function buildClouds() {
     addFoldable(spread, cloud, x, y, z);
     clouds.push(cloud);
   });
-  const whale = addFoldable(spread, createWhale(), -0.65, 2.03, -1.27);
+  const whale = addFoldable(spread, createWhale(), -1.25, 2.03, -1.27);
   whale.scale.setScalar(1.12);
   addClickable(spread, whale, 'whale', PAGES[2].toast);
   const traveler = addFoldable(spread, createTraveler(), -0.25, 0.42, -0.35);
   traveler.scale.multiplyScalar(0.70);
-  addClickable(spread, traveler, 'traveler', PAGES[2].toast);
+  addClickable(spread, traveler, 'traveler', PAGES[2].toast, traveler.userData.hitProxy || traveler);
   for (let i = 0; i < 7; i += 1) {
     const star = paper(starShape(0.08 + (i % 3) * 0.025), '#F4E4B5', { outline: false, castShadow: false });
     addFoldable(spread, star, -3.7 + i * 1.18, 2.55 + (i % 2) * 0.34, -2.16);
   }
   spread.userData.onPull = (value) => {
     whale.position.x = -1.25 + value * 2.50;
-    whale.position.y = 2.03 + Math.sin(value * Math.PI) * 0.34;
-    whale.rotation.z = (value - 0.5) * 0.13;
+    whale.userData.baseY = 2.03 + Math.sin(value * Math.PI) * 0.34;
+    whale.userData.baseRotationZ = (value - 0.5) * 0.13;
+    applyClickableTransform(whale, spread.userData.foldValue ?? 1);
     clouds.forEach((cloud, i) => { cloud.position.x = cloud.userData.baseX + (i % 2 ? -1 : 1) * value * 0.34; });
     spread.userData.skyMaterials.forEach(({ material, day, dusk }) => material.color.copy(day).lerp(dusk, value * 0.32));
   };
@@ -383,10 +434,14 @@ function buildDesert() {
   addFoldable(spread, makeCloud('#F4DFC0', 0.29), 3.68, 3.17, -2.34);
 
   const sun = new THREE.Group();
+  const rayShape = polygonShape([[0, 0.62], [-0.09, 0.41], [0.09, 0.41]]);
+  const sunRayGeometry = new THREE.ExtrudeGeometry(rayShape, { depth: 0.035, bevelEnabled: false, curveSegments: 12, steps: 1 });
+  sunRayGeometry.computeBoundingBox();
   for (let i = 0; i < 18; i += 1) {
     const angle = (i / 18) * Math.PI * 2;
-    const ray = polygonShape([[0, 0.62], [-0.09, 0.41], [0.09, 0.41]]);
-    const mesh = paper(ray, i % 2 ? '#F6C45C' : '#F8D878', { outlineScale: 1.02, castShadow: false });
+    const mesh = paper(null, i % 2 ? '#F6C45C' : '#F8D878', {
+      geometry: sunRayGeometry, outlineScale: 1.02, castShadow: false,
+    });
     mesh.rotation.z = angle;
     sun.add(mesh);
   }
@@ -403,14 +458,15 @@ function buildDesert() {
   cactusRight.rotation.z = 0.04;
   const traveler = addFoldable(spread, createTraveler(), 0.10, 0.05, -0.16);
   traveler.scale.multiplyScalar(1.04);
-  addClickable(spread, traveler, 'traveler', PAGES[3].toast);
+  addClickable(spread, traveler, 'traveler', PAGES[3].toast, traveler.userData.hitProxy || traveler);
   const rockColors = ['#B47758', '#C98D63', '#D5A778'];
   for (let i = 0; i < 6; i += 1) {
     const rock = paper(ellipseShape(0.14 + (i % 3) * 0.04, 0.08 + (i % 2) * 0.025), rockColors[i % 3]);
     addFoldable(spread, rock, -3.6 + i * 1.35, 0.05, -0.20 + (i % 2) * 0.16);
   }
   spread.userData.onPull = (value) => {
-    sun.position.y = 3.05 - value * 2.05;
+    sun.userData.finalY = 3.05 - value * 2.05;
+    sun.position.y = sun.userData.finalY * (spread.userData.foldValue ?? 1);
     sun.position.x = 2.50 + value * 0.28;
     sun.rotation.z = value * 0.20;
     spread.userData.skyMaterials.forEach(({ material, day, dusk }) => material.color.copy(day).lerp(dusk, value * 0.88));
@@ -442,9 +498,10 @@ function buildSea() {
 
   spread.userData.onPull = (value) => {
     boat.position.x = -1.95 + value * 3.35;
-    boat.position.y = 0.38 + Math.sin(value * Math.PI * 2) * 0.10;
-    boat.rotation.z = Math.sin(value * Math.PI * 2) * 0.035;
-    lighthouse.userData.beam.rotation.z = -0.12 + value * 0.34;
+    boat.userData.baseY = 0.38 + Math.sin(value * Math.PI * 2) * 0.10;
+    boat.userData.baseRotationZ = Math.sin(value * Math.PI * 2) * 0.035;
+    applyClickableTransform(boat, spread.userData.foldValue ?? 1);
+    lighthouse.userData.beam.rotation.z = 0.12 - value * 0.34;
     stars.rotation.z = value * 0.06;
     spread.userData.skyMaterials.forEach(({ material, day, dusk }) => material.color.copy(day).lerp(dusk, value * 0.46));
   };
@@ -459,9 +516,15 @@ export function createSpread(index) {
 
 export function setSpreadFold(spread, value) {
   const fold = THREE.MathUtils.clamp(value, 0, 1);
+  spread.userData.foldValue = fold;
   spread.userData.foldables.forEach((object) => {
     object.visible = fold > 0.012;
     object.rotation.x = (object.userData.finalRotationX || 0) - (1 - fold) * Math.PI / 2;
+    if (object.userData.clickable) {
+      applyClickableTransform(object, fold);
+    } else {
+      object.position.y = (object.userData.finalY ?? 0) * fold;
+    }
   });
 }
 

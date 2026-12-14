@@ -11,7 +11,7 @@ import trimesh
 from trimesh.visual.material import PBRMaterial
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "model.glb"
+OUT = ROOT / "public" / "model.glb"
 
 scene = trimesh.Scene()
 
@@ -48,6 +48,7 @@ for side, x in (("left", -2.76), ("right", 2.76)):
 # A narrow, darker gutter makes the center fold legible at thumbnail size.
 box("center_gutter", (0.00, 0.235, 0.00), (0.055, 0.018, 7.00), "#B7A98B")
 
+OUT.parent.mkdir(parents=True, exist_ok=True)
 scene.export(OUT)
 print(f"saved: {OUT}")
 print(f"mesh_count: {len(scene.geometry)}")

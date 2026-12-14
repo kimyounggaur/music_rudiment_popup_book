@@ -16,17 +16,21 @@ export function seededRandom(seed = 1) {
 }
 
 export function paperMaterial(color, options = {}) {
-  const key = `${color}|${options.emissive || ''}|${options.transparent ? 1 : 0}|${options.opacity ?? 1}`;
+  const transparent = Boolean(options.transparent);
+  const opacity = options.opacity ?? 1;
+  const emissive = options.emissive || '';
+  const emissiveIntensity = options.emissiveIntensity ?? 0;
+  const key = `${color}|${emissive}|${emissiveIntensity}|${transparent ? 1 : 0}|${opacity}`;
   if (!options.unique && materialCache.has(key)) return materialCache.get(key);
   const material = new THREE.MeshStandardMaterial({
     color,
     roughness: 0.91,
     metalness: 0,
     side: THREE.DoubleSide,
-    transparent: Boolean(options.transparent),
-    opacity: options.opacity ?? 1,
-    emissive: options.emissive || '#000000',
-    emissiveIntensity: options.emissiveIntensity || 0,
+    transparent,
+    opacity,
+    emissive: emissive || '#000000',
+    emissiveIntensity,
   });
   if (!options.unique) materialCache.set(key, material);
   return material;
@@ -84,14 +88,14 @@ export function polygonShape(points) {
 }
 
 export function paper(shape, color, options = {}) {
-  const depth = options.depth ?? 0.035;
-  const geometry = new THREE.ExtrudeGeometry(shape, {
-    depth,
+  const geometry = options.geometry || new THREE.ExtrudeGeometry(shape, {
+    depth: options.depth ?? 0.035,
     bevelEnabled: false,
     curveSegments: options.curveSegments ?? 12,
     steps: 1,
   });
-  geometry.computeBoundingBox();
+  if (!geometry.boundingBox) geometry.computeBoundingBox();
+  const depth = options.depth ?? (geometry.boundingBox.max.z - geometry.boundingBox.min.z || 0.035);
   const group = new THREE.Group();
   const front = new THREE.Mesh(geometry, options.material || paperMaterial(color));
   front.castShadow = options.castShadow !== false;
@@ -185,7 +189,7 @@ export function storyPlane(story, pageNumber) {
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     ctx.font = '600 47px "Noto Serif CJK KR", "Nanum Myeongjo", serif';
-    story.forEach((line, index) => ctx.fillText(line, 68, 92 + index * 102));
+    story.forEach((line, index) => ctx.fillText(line, 68, 92 + index * 102, w - 136));
     ctx.fillStyle = '#A5977D';
     ctx.font = '28px "Noto Serif CJK KR", serif';
     ctx.textAlign = 'right';
@@ -196,7 +200,6 @@ export function storyPlane(story, pageNumber) {
     new THREE.MeshBasicMaterial({ map: texture, side: THREE.DoubleSide, toneMapped: false }),
   );
   mesh.rotation.x = -Math.PI / 2;
-  mesh.receiveShadow = true;
   return mesh;
 }
 

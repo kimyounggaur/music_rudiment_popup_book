@@ -58,13 +58,24 @@
 
 <noscript><div class="noscript">3D 팝업북을 보려면 자바스크립트를 켜 주세요.</div></noscript>
 <script>
-  function showError(message) {
+  function showError(message, options) {
+    var force = Boolean(options && options.force);
+    var text = String(message || '알 수 없는 오류가 발생했습니다');
+    if (window.__SCENE_READY__ && !force) {
+      if (window.console && console.error) console.error(text);
+      return;
+    }
     var box = document.getElementById('errBox');
+    if (box && box.textContent && !force) return;
     var pct = document.getElementById('pct');
     var loading = document.getElementById('loading');
-    if (loading) loading.classList.remove('done');
+    if (loading) {
+      loading.hidden = false;
+      loading.removeAttribute('aria-hidden');
+      loading.classList.remove('done');
+    }
     if (pct) pct.textContent = '불러오지 못했습니다';
-    if (box) box.textContent = String(message || '알 수 없는 오류가 발생했습니다');
+    if (box) box.textContent = text;
   }
   window.showError = showError;
   window.addEventListener('error', function () { showError('장면을 여는 중 문제가 발생했습니다. 브라우저의 그래픽 가속 설정을 확인한 뒤 다시 시도해 주세요.'); });

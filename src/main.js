@@ -3,6 +3,11 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { PAGES, createSpread, setSpreadFold, applySpreadPull, setTravelerModel } from './scenes.js';
 import { paperMaterial, seededRandom } from './paper.js';
+import {
+  computeTransitionState, triggerObjectInteraction, stepSpreadAnimations,
+  resetSpreadAnimations, hasActiveSpreadAnimations, resolveKeyAction,
+  isPrimaryPointerEvent, computeByteProgress, createQualityMonitor,
+} from './book-logic.js';
 
 const $ = (id) => document.getElementById(id);
 const stage = $('stage');
@@ -31,7 +36,7 @@ let renderer;
 try {
   renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false, preserveDrawingBuffer: shotMode });
 } catch (error) {
-  window.showError(`현재 브라우저에서 웹 그래픽을 시작할 수 없습니다: ${error.message || error}`);
+  window.showError(`현재 브라우저에서 웹 그래픽을 시작할 수 없습니다: ${error.message || error}`, { force: true });
   throw error;
 }
 renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
@@ -58,6 +63,36 @@ controls.maxPolarAngle = 1.43;
 controls.minAzimuthAngle = -1.28;
 controls.maxAzimuthAngle = 1.28;
 controls.target.set(0, 1.65, 0);
+
+let needsRender = true;
+let contextLost = false;
+const qualityMonitor = createQualityMonitor();
+let qualityReduced = false;
+
+function requestRender() {
+  needsRender = true;
+  if (shotMode && !contextLost) {
+    renderer.render(scene, camera);
+    needsRender = false;
+  }
+}
+
+controls.addEventListener('change', requestRender);
+
+renderer.domElement.addEventListener('webglcontextlost', (event) => {
+  event.preventDefault();
+  contextLost = true;
+  if (!shotMode) renderer.setAnimationLoop(null);
+  qualityMonitor.resetTiming();
+  showToast('그래픽 장치를 복구하는 중입니다...');
+});
+
+renderer.domElement.addEventListener('webglcontextrestored', () => {
+  contextLost = false;
+  requestRender();
+  if (!shotMode && !document.hidden) renderer.setAnimationLoop(animate);
+  showToast('화면을 복구했습니다');
+});
 
 scene.add(new THREE.HemisphereLight('#FFF0D6', '#3B2B30', 1.75));
 const keyLight = new THREE.DirectionalLight('#FFE0B5', 2.65);
@@ -193,16 +228,14 @@ PAGES.forEach((page, index) => {
   pageDots.appendChild(dot);
 });
 
-function easeInOut(value) {
-  return value < 0.5 ? 4 * value * value * value : 1 - Math.pow(-2 * value + 2, 3) / 2;
-}
-
 function goTo(index) {
   if (transition || index === currentIndex || index < 0 || index >= PAGES.length || !currentSpread) return;
+  cancelTabDrag();
+  pointerStart = null;
   const direction = index > currentIndex ? 1 : -1;
   const from = currentSpread;
+  resetSpreadAnimations(from);
   const to = getSpread(index);
-  to.visible = true;
   setSpreadFold(to, 0);
   applySpreadPull(to, 0);
   pullTween = null;
@@ -211,29 +244,30 @@ function goTo(index) {
   const pivot = direction > 0 ? nextTurningPage : prevTurningPage;
   pivot.visible = true;
   pivot.rotation.z = 0;
+  const duration = reducedMotion || shotMode ? 0 : 1380;
+  to.visible = duration === 0;
   transition = {
     from, to, pivot, direction,
     start: performance.now(),
-    duration: reducedMotion || shotMode ? 0 : 1380,
+    duration,
   };
   updateUI();
   playPaperSound();
-  if (transition.duration === 0) updateTransition(transition.start);
+  if (duration === 0) updateTransition(transition.start);
+  requestRender();
 }
 
 function updateTransition(now) {
   if (!transition) return;
   const t = transition.duration === 0 ? 1 : Math.min(1, (now - transition.start) / transition.duration);
-  const oldFold = 1 - THREE.MathUtils.clamp(t / 0.43, 0, 1);
-  const newFold = THREE.MathUtils.clamp((t - 0.34) / 0.52, 0, 1);
-  setSpreadFold(transition.from, oldFold);
-  setSpreadFold(transition.to, newFold);
-  transition.from.visible = t < 0.48;
-  transition.to.visible = t >= 0.28;
-  const turn = easeInOut(THREE.MathUtils.clamp(t / 0.79, 0, 1));
-  transition.pivot.rotation.z = transition.direction * turn * Math.PI;
-  transition.pivot.visible = t < 0.82;
-  if (t >= 1) {
+  const state = computeTransitionState(t);
+  setSpreadFold(transition.from, state.oldFold);
+  setSpreadFold(transition.to, state.newFold);
+  transition.from.visible = state.fromVisible;
+  transition.to.visible = state.toVisible;
+  transition.pivot.rotation.z = transition.direction * state.turn * Math.PI;
+  transition.pivot.visible = state.pivotVisible;
+  if (state.done) {
     transition.from.visible = false;
     transition.to.visible = true;
     setSpreadFold(transition.to, 1);
@@ -249,6 +283,7 @@ function setPull(value) {
   if (!currentSpread || transition) return;
   pullTween = null;
   applySpreadPull(currentSpread, value);
+  requestRender();
 }
 
 function tweenPull(target) {
@@ -256,9 +291,11 @@ function tweenPull(target) {
   const from = currentSpread.userData.pullValue;
   if (reducedMotion || shotMode) {
     applySpreadPull(currentSpread, target);
+    requestRender();
     return;
   }
   pullTween = { from, to: target, start: performance.now(), duration: 520 };
+  requestRender();
 }
 
 function updatePullTween(now) {
@@ -278,11 +315,19 @@ function showToast(message) {
   toastTimer = setTimeout(() => toast.classList.remove('show'), 2400);
 }
 
-function resetCamera() {
-  const aspect = window.innerWidth / window.innerHeight;
+function updateCameraProjection() {
+  const aspect = window.innerWidth / Math.max(1, window.innerHeight);
   camera.aspect = aspect;
   camera.fov = aspect < 0.78 ? 43 : aspect < 1.15 ? 39 : 35;
   camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  controls.update();
+  requestRender();
+  return aspect;
+}
+
+function resetCamera() {
+  const aspect = updateCameraProjection();
   const verticalFov = THREE.MathUtils.degToRad(camera.fov);
   const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * aspect);
   const fitHeight = 7.5 / (2 * Math.tan(verticalFov / 2));
@@ -293,6 +338,7 @@ function resetCamera() {
   camera.position.copy(controls.target).addScaledVector(direction, distance);
   controls.update();
   controls.saveState();
+  requestRender();
 }
 
 prevBtn.addEventListener('click', () => goTo(currentIndex - 1));
@@ -307,27 +353,37 @@ $('resetBtn').addEventListener('click', () => {
 });
 
 const raycaster = new THREE.Raycaster();
+raycaster.layers.enable(1);
 const pointer = new THREE.Vector2();
 let tabDrag = null;
 let pointerStart = null;
 
 function setRayFromEvent(event) {
   const rect = renderer.domElement.getBoundingClientRect();
-  pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
-  pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+  pointer.x = ((event.clientX - rect.left) / (rect.width || 1)) * 2 - 1;
+  pointer.y = -((event.clientY - rect.top) / (rect.height || 1)) * 2 + 1;
   raycaster.setFromCamera(pointer, camera);
 }
 
-function tabHit(event) {
+function isObjectBranchVisible(object) {
+  let current = object;
+  while (current) {
+    if (!current.visible) return false;
+    current = current.parent;
+  }
+  return true;
+}
+
+function isRayOverTab() {
   if (!currentSpread || transition || !currentSpread.visible) return false;
-  setRayFromEvent(event);
   return raycaster.intersectObject(currentSpread.userData.tab, true).length > 0;
 }
 
-function clickableHit(event) {
+function findClickableFromRay() {
   if (!currentSpread || transition || !currentSpread.visible) return null;
-  setRayFromEvent(event);
-  const hits = raycaster.intersectObjects(currentSpread.userData.clickables, true);
+  const targets = currentSpread.userData.clickableHitTargets.filter(isObjectBranchVisible);
+  if (!targets.length) return null;
+  const hits = raycaster.intersectObjects(targets, true);
   if (!hits.length) return null;
   let object = hits[0].object;
   while (object) {
@@ -338,12 +394,25 @@ function clickableHit(event) {
   return null;
 }
 
+function cancelTabDrag() {
+  if (!tabDrag) return;
+  const { pointerId } = tabDrag;
+  tabDrag = null;
+  controls.enabled = true;
+  if (renderer.domElement.hasPointerCapture(pointerId)) {
+    renderer.domElement.releasePointerCapture(pointerId);
+  }
+  renderer.domElement.style.cursor = 'grab';
+}
+
 renderer.domElement.addEventListener('pointerdown', (event) => {
-  pointerStart = { x: event.clientX, y: event.clientY };
-  if (tabHit(event)) {
+  if (!isPrimaryPointerEvent(event)) return;
+  setRayFromEvent(event);
+  if (isRayOverTab()) {
     event.preventDefault();
     event.stopImmediatePropagation();
     pullTween = null;
+    pointerStart = null;
     tabDrag = {
       pointerId: event.pointerId,
       y: event.clientY,
@@ -353,84 +422,83 @@ renderer.domElement.addEventListener('pointerdown', (event) => {
     controls.enabled = false;
     renderer.domElement.setPointerCapture(event.pointerId);
     renderer.domElement.style.cursor = 'ns-resize';
+    return;
   }
+  pointerStart = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
 }, { capture: true });
 
 renderer.domElement.addEventListener('pointermove', (event) => {
   if (tabDrag) {
+    if (event.pointerId !== tabDrag.pointerId) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     const delta = event.clientY - tabDrag.y;
     tabDrag.moved ||= Math.abs(delta) > 4;
     applySpreadPull(currentSpread, tabDrag.pull + delta / 170);
+    requestRender();
     return;
   }
   if (event.pointerType === 'mouse' && currentSpread && !transition) {
-    const overTab = tabHit(event);
-    renderer.domElement.style.cursor = overTab ? 'ns-resize' : clickableHit(event) ? 'pointer' : 'grab';
+    setRayFromEvent(event);
+    renderer.domElement.style.cursor = isRayOverTab()
+      ? 'ns-resize'
+      : findClickableFromRay()
+        ? 'pointer'
+        : 'grab';
   }
 }, { capture: true });
 
 renderer.domElement.addEventListener('pointerup', (event) => {
   if (tabDrag) {
+    if (event.pointerId !== tabDrag.pointerId) return;
     event.preventDefault();
     event.stopImmediatePropagation();
     const moved = tabDrag.moved;
-    tabDrag = null;
-    controls.enabled = true;
-    if (renderer.domElement.hasPointerCapture(event.pointerId)) renderer.domElement.releasePointerCapture(event.pointerId);
-    renderer.domElement.style.cursor = 'grab';
+    cancelTabDrag();
     if (!moved && currentSpread) tweenPull(currentSpread.userData.pullValue > 0.5 ? 0 : 1);
     return;
   }
-  if (pointerStart && Math.hypot(event.clientX - pointerStart.x, event.clientY - pointerStart.y) < 6) {
-    const target = clickableHit(event);
+  if (!isPrimaryPointerEvent(event)) return;
+  if (
+    pointerStart
+    && pointerStart.pointerId === event.pointerId
+    && Math.hypot(event.clientX - pointerStart.x, event.clientY - pointerStart.y) < 6
+  ) {
+    setRayFromEvent(event);
+    const target = findClickableFromRay();
     if (target) triggerClickable(target);
   }
-  pointerStart = null;
+  if (pointerStart && pointerStart.pointerId === event.pointerId) {
+    pointerStart = null;
+  }
 }, { capture: true });
 
-renderer.domElement.addEventListener('pointercancel', () => {
-  tabDrag = null;
-  pointerStart = null;
-  controls.enabled = true;
-  renderer.domElement.style.cursor = 'grab';
-});
+renderer.domElement.addEventListener('pointercancel', (event) => {
+  if (tabDrag && event.pointerId === tabDrag.pointerId) {
+    cancelTabDrag();
+  }
+  if (pointerStart && pointerStart.pointerId === event.pointerId) {
+    pointerStart = null;
+  }
+}, { capture: true });
 
 function triggerClickable(target) {
-  const now = performance.now();
-  target.userData.bounceStart = reducedMotion || shotMode ? 0 : now;
-  target.userData.restY = target.position.y;
-  target.userData.restRotationZ = target.rotation.z;
+  triggerObjectInteraction(target, performance.now(), { reducedMotion, shotMode });
   showToast(target.userData.clickLabel || PAGES[currentIndex].toast);
   playChime();
-  if (target.userData.beam) {
-    target.userData.beam.material?.emissive?.set('#FFD56F');
-  }
-}
-
-function updateBounces(now) {
-  if (!currentSpread) return;
-  currentSpread.userData.clickables.forEach((object) => {
-    const start = object.userData.bounceStart;
-    if (!start) return;
-    const t = Math.min(1, (now - start) / 720);
-    object.position.y = object.userData.restY + Math.sin(t * Math.PI) * 0.34;
-    object.rotation.z = object.userData.restRotationZ + Math.sin(t * Math.PI * 2) * 0.055;
-    if (t >= 1) {
-      object.position.y = object.userData.restY;
-      object.rotation.z = object.userData.restRotationZ;
-      object.userData.bounceStart = 0;
-    }
-  });
+  requestRender();
 }
 
 window.addEventListener('keydown', (event) => {
-  if (event.altKey || event.ctrlKey || event.metaKey) return;
-  if (event.key === 'ArrowLeft') { event.preventDefault(); goTo(currentIndex - 1); }
-  if (event.key === 'ArrowRight') { event.preventDefault(); goTo(currentIndex + 1); }
-  if (event.key.toLowerCase() === 'r') resetCamera();
-  if (event.code === 'Space' && !['BUTTON', 'A', 'INPUT'].includes(document.activeElement?.tagName)) {
+  const action = resolveKeyAction(event, document.activeElement?.tagName);
+  if (!action) return;
+  if (action === 'prev') { event.preventDefault(); goTo(currentIndex - 1); }
+  if (action === 'next') { event.preventDefault(); goTo(currentIndex + 1); }
+  if (action === 'reset') {
+    resetCamera();
+    showToast('시점을 처음 위치로 되돌렸습니다');
+  }
+  if (action === 'togglePull') {
     event.preventDefault();
     if (currentSpread) tweenPull(currentSpread.userData.pullValue > 0.5 ? 0 : 1);
   }
@@ -439,6 +507,9 @@ window.addEventListener('keydown', (event) => {
 let audioContext = null;
 let masterGain = null;
 let soundEnabled = false;
+let soundToggling = false;
+let suspendTimer = null;
+let paperNoiseBuffer = null;
 const ambientNodes = [];
 
 function ensureAudio() {
@@ -462,26 +533,56 @@ function ensureAudio() {
 }
 
 soundBtn.addEventListener('click', async () => {
-  ensureAudio();
-  if (!audioContext) {
-    showToast('현재 브라우저는 배경 소리를 지원하지 않습니다');
-    return;
+  if (soundToggling) return;
+  soundToggling = true;
+  try {
+    ensureAudio();
+    if (!audioContext) {
+      showToast('현재 브라우저는 배경 소리를 지원하지 않습니다');
+      return;
+    }
+    clearTimeout(suspendTimer);
+    if (audioContext.state === 'suspended') {
+      await audioContext.resume();
+    }
+    soundEnabled = !soundEnabled;
+    masterGain.gain.setTargetAtTime(soundEnabled ? 0.65 : 0, audioContext.currentTime, 0.08);
+    if (!soundEnabled) {
+      suspendTimer = setTimeout(() => {
+        if (!soundEnabled && audioContext && audioContext.state === 'running') {
+          audioContext.suspend().catch(() => {});
+        }
+      }, 250);
+    }
+    soundBtn.setAttribute('aria-pressed', String(soundEnabled));
+    soundBtn.setAttribute('aria-label', soundEnabled ? '배경 소리 끄기' : '배경 소리 켜기');
+    soundBtn.title = soundEnabled ? '배경 소리 끄기' : '배경 소리 켜기';
+  } catch {
+    soundEnabled = false;
+    soundBtn.setAttribute('aria-pressed', 'false');
+    soundBtn.setAttribute('aria-label', '배경 소리 켜기');
+    soundBtn.title = '배경 소리 켜기';
+    showToast('현재 환경에서는 배경 소리를 재생할 수 없습니다');
+  } finally {
+    soundToggling = false;
   }
-  await audioContext.resume();
-  soundEnabled = !soundEnabled;
-  masterGain.gain.setTargetAtTime(soundEnabled ? 0.65 : 0, audioContext.currentTime, 0.08);
-  soundBtn.setAttribute('aria-pressed', String(soundEnabled));
-  soundBtn.setAttribute('aria-label', soundEnabled ? '배경 소리 끄기' : '배경 소리 켜기');
-  soundBtn.title = soundEnabled ? '배경 소리 끄기' : '배경 소리 켜기';
 });
 
-function playPaperSound() {
-  if (!soundEnabled || !audioContext) return;
+function getPaperNoiseBuffer() {
+  if (paperNoiseBuffer || !audioContext) return paperNoiseBuffer;
   const length = Math.floor(audioContext.sampleRate * 0.20);
   const buffer = audioContext.createBuffer(1, length, audioContext.sampleRate);
   const data = buffer.getChannelData(0);
-  const random = seededRandom(Math.floor(performance.now()));
+  const random = seededRandom(20261214);
   for (let i = 0; i < length; i += 1) data[i] = (random() * 2 - 1) * Math.pow(1 - i / length, 1.8);
+  paperNoiseBuffer = buffer;
+  return paperNoiseBuffer;
+}
+
+function playPaperSound() {
+  if (!soundEnabled || !audioContext) return;
+  const buffer = getPaperNoiseBuffer();
+  if (!buffer) return;
   const source = audioContext.createBufferSource();
   const filter = audioContext.createBiquadFilter();
   const gain = audioContext.createGain();
@@ -509,21 +610,41 @@ function playChime() {
 }
 
 window.addEventListener('resize', () => {
-  renderer.setSize(window.innerWidth, window.innerHeight);
-  resetCamera();
-  if (shotMode) renderer.render(scene, camera);
+  updateCameraProjection();
 });
 
 const loader = new GLTFLoader();
-THREE.DefaultLoadingManager.onProgress = (_url, loaded, total) => {
-  const progress = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
+const loadProgress = [
+  { loaded: 0, total: 6940, done: false },
+  { loaded: 0, total: 5311212, done: false },
+];
+
+function updateLoadProgress() {
+  const progress = computeByteProgress(loadProgress);
   barFill.style.width = `${progress}%`;
   pct.textContent = `${progress}%`;
-};
+}
+
+function loadTracked(url, index) {
+  return loader.loadAsync(url, (event) => {
+    loadProgress[index].loaded = event.loaded;
+    if (event.lengthComputable && event.total > 0) {
+      loadProgress[index].total = event.total;
+    }
+    updateLoadProgress();
+  }).then((gltf) => {
+    loadProgress[index].done = true;
+    if (loadProgress[index].total > 0) {
+      loadProgress[index].loaded = loadProgress[index].total;
+    }
+    updateLoadProgress();
+    return gltf;
+  });
+}
 
 Promise.all([
-  loader.loadAsync('./model.glb'),
-  loader.loadAsync('./little-prince-fox.glb'),
+  loadTracked('./model.glb', 0),
+  loadTracked('./little-prince-fox.glb', 1),
 ]).then(([book, characters]) => {
   book.scene.traverse((object) => {
     if (object.isMesh) {
@@ -541,47 +662,77 @@ Promise.all([
   barFill.style.width = '100%';
   pct.textContent = '100%';
   renderer.render(scene, camera);
-  requestAnimationFrame(() => loading.classList.add('done'));
+  needsRender = false;
+  requestAnimationFrame(() => {
+    loading.classList.add('done');
+    loading.setAttribute('aria-hidden', 'true');
+    setTimeout(() => {
+      if (loading.classList.contains('done')) loading.hidden = true;
+    }, 450);
+  });
   window.__SCENE_READY__ = true;
 }).catch((error) => {
-  window.showError(`모형을 불러오지 못했습니다: ${error.message || error}`);
+  window.showError(`모형을 불러오지 못했습니다: ${error.message || error}`, { force: true });
 });
 
-let frameSampleTime = 0;
-let frameTimeEMA = 16;
-let sampledFrames = 0;
-let qualityReduced = false;
-
 function animate(now) {
-  updateTransition(now);
-  updatePullTween(now);
-  updateBounces(now);
-  controls.update();
-  renderer.render(scene, camera);
-  if (frameSampleTime) {
-    const delta = Math.min(100, now - frameSampleTime);
-    frameTimeEMA = frameTimeEMA * 0.96 + delta * 0.04;
-    sampledFrames += 1;
+  if (contextLost || document.hidden) return;
+  let didRender = false;
+  if (transition) {
+    updateTransition(now);
+    needsRender = true;
   }
-  frameSampleTime = now;
-  if (!qualityReduced && sampledFrames > 150 && frameTimeEMA > 30) {
-    qualityReduced = true;
-    renderer.setPixelRatio(1);
-    renderer.setSize(window.innerWidth, window.innerHeight);
-    keyLight.shadow.mapSize.set(1024, 1024);
-    if (keyLight.shadow.map) {
-      keyLight.shadow.map.dispose();
-      keyLight.shadow.map = null;
+  if (pullTween) {
+    updatePullTween(now);
+    needsRender = true;
+  }
+  if (currentSpread && hasActiveSpreadAnimations(currentSpread)) {
+    stepSpreadAnimations(currentSpread, now);
+    needsRender = true;
+  }
+  if (controls.update()) {
+    needsRender = true;
+  }
+  if (needsRender) {
+    renderer.render(scene, camera);
+    needsRender = false;
+    didRender = true;
+  }
+  if (didRender) {
+    if (!qualityReduced && qualityMonitor.recordFrame(now)) {
+      qualityReduced = true;
+      renderer.setPixelRatio(1);
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      keyLight.shadow.mapSize.set(1024, 1024);
+      if (keyLight.shadow.map) {
+        keyLight.shadow.map.dispose();
+        keyLight.shadow.map = null;
+      }
+      needsRender = true;
     }
+  } else {
+    qualityMonitor.resetTiming();
   }
 }
 
-if (!shotMode) renderer.setAnimationLoop(animate);
+document.addEventListener('visibilitychange', () => {
+  qualityMonitor.resetTiming();
+  if (shotMode || contextLost) return;
+  if (document.hidden) {
+    renderer.setAnimationLoop(null);
+  } else {
+    needsRender = true;
+    renderer.setAnimationLoop(animate);
+  }
+});
+
+if (!shotMode && !document.hidden) renderer.setAnimationLoop(animate);
 
 window.__seek = (value) => {
   if (currentSpread) applySpreadPull(currentSpread, THREE.MathUtils.clamp(Number(value) || 0, 0, 1));
   controls.update();
   renderer.render(scene, camera);
+  needsRender = false;
 };
 window.__BOOK__ = {
   goTo: (page) => goTo(THREE.MathUtils.clamp(Math.floor(page) - 1, 0, PAGES.length - 1)),
